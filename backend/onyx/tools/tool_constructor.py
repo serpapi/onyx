@@ -23,6 +23,7 @@ from onyx.image_gen.exceptions import ImageGenerationNotConfiguredError
 from onyx.image_gen.generation import resolve_image_model
 from onyx.integrations.chat_tools import build_integration_chat_tools
 from onyx.integrations.models import ApprovalMode
+from onyx.llm.cancellation import check_cancelled
 from onyx.llm.interfaces import LLM
 from onyx.onyxbot.slack.models import SlackContext
 from onyx.tools.built_in_tools import get_built_in_tool_by_id
@@ -213,7 +214,7 @@ def construct_tools(
     A Blocked action is never built; ``approval_mode`` decides what an Ask
     action does."""
     with (
-        nested_session_slot(),
+        nested_session_slot(check_cancelled),
         get_session_with_current_tenant_if_none(db_session) as db_session,
     ):
         return _construct_tools_impl(
