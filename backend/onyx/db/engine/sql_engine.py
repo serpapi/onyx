@@ -17,6 +17,8 @@ from onyx.configs.app_configs import (
     DB_READONLY_USER,
     LOG_POSTGRES_CONN_COUNTS,
     LOG_POSTGRES_LATENCY,
+    POSTGRES_API_SERVER_POOL_OVERFLOW,
+    POSTGRES_API_SERVER_POOL_SIZE,
     POSTGRES_DB,
     POSTGRES_HOST,
     POSTGRES_PASSWORD,
@@ -438,6 +440,23 @@ def get_session_with_current_tenant() -> Generator[Session, None, None]:
     """Standard way to get a DB session."""
     with get_session_with_tenant(tenant_id=get_optional_tenant_id()) as session:
         yield session
+
+
+# Half of the API pool: every holder can get its second connection, and the
+# other half is free for the rest of the process.
+_nested_session_slots = threading.BoundedSemaphore(
+    max(1, (POSTGRES_API_SERVER_POOL_SIZE + POSTGRES_API_SERVER_POOL_OVERFLOW) // 2)
+)
+
+
+@contextmanager
+def nested_session_slot() -> Generator[None, None, None]:
+    """Wait for a turn to do work that opens a second DB session while it holds
+    one. Without this limit, a burst of such work takes every connection of the
+    pool, and each holder waits for another until the pool timeout. Enter it
+    before the first session, and never inside another slot."""
+    with _nested_session_slots:
+        yield
 
 
 @contextmanager

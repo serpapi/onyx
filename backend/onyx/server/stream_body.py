@@ -10,6 +10,7 @@ a thread for each packet delays the loop more than the packet does.
 """
 
 import asyncio
+import contextvars
 import inspect
 import queue
 from collections.abc import AsyncGenerator, Callable, Generator
@@ -122,8 +123,8 @@ async def stream_body(
     body: Generator[str | StreamPause, None, None],
 ) -> AsyncGenerator[str, None]:
     """The text of `body`, in order, as an async response body. The chunks of
-    one step go out together. `body` closes when the response ends or the
-    client disconnects."""
+    one step go out together. `body` closes in a thread when the client
+    disconnects."""
     next_is_short: Callable[[], bool] | None = None
     try:
         while True:
@@ -144,7 +145,11 @@ async def stream_body(
                 next_is_short = step.pause.next_is_short
                 await _wait(step.pause)
     finally:
+        # Closing drops the unread backlog of the client, which can be long. It
+        # is not awaited: the cancellation of the request must not stop it.
         # A forced shutdown can leave a step running. The body then closes when
         # that thread drops it.
-        if inspect.getgeneratorstate(body) != inspect.GEN_RUNNING:
-            body.close()
+        if inspect.getgeneratorstate(body) == inspect.GEN_SUSPENDED:
+            asyncio.get_running_loop().run_in_executor(
+                None, contextvars.copy_context().run, body.close
+            )

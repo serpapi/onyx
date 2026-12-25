@@ -8,7 +8,10 @@ from onyx.configs.app_configs import DISABLE_VECTOR_DB
 from onyx.configs.chat_configs import DISABLE_POSTGRES_QUERY_TOOL
 from onyx.context.search.models import BaseFilters
 from onyx.db.chat import chat_approval_options, get_saved_tool_options
-from onyx.db.engine.sql_engine import get_session_with_current_tenant_if_none
+from onyx.db.engine.sql_engine import (
+    get_session_with_current_tenant_if_none,
+    nested_session_slot,
+)
 from onyx.db.image_generation import fetch_default_image_model
 from onyx.db.llm import can_user_generate_images
 from onyx.db.models import User
@@ -209,7 +212,10 @@ def construct_tools(
     integrations the agent can use, with current credentials and policies.
     A Blocked action is never built; ``approval_mode`` decides what an Ask
     action does."""
-    with get_session_with_current_tenant_if_none(db_session) as db_session:
+    with (
+        nested_session_slot(),
+        get_session_with_current_tenant_if_none(db_session) as db_session,
+    ):
         return _construct_tools_impl(
             configuration=configuration,
             db_session=db_session,

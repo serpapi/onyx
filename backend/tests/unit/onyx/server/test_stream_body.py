@@ -212,9 +212,9 @@ def test_a_disconnect_detaches_a_waiting_reader_at_once() -> None:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert reader._closed
 
     asyncio.run(disconnect())
+    assert reader._closed
     reader.publish(_delta("after the disconnect"))
     assert list(reader) == []
 
@@ -429,3 +429,35 @@ def test_resumed_streams_read_the_cache_only_in_threads() -> None:
         asyncio.run(read())
     assert len(reads) >= 5
     assert threading.get_ident() not in reads
+
+
+def test_a_disconnected_body_closes_in_a_thread() -> None:
+    """The backlog that a slow client leaves can take long to drop. The close
+    also completes when the request is cancelled a second time."""
+    loop_thread = threading.get_ident()
+    release = threading.Event()
+    closed_by: list[int] = []
+
+    def body() -> Generator[str | StreamPause, None, None]:
+        try:
+            yield "sent"
+            yield StreamPause(60)
+        finally:
+            release.wait(10)
+            closed_by.append(threading.get_ident())
+
+    async def disconnect() -> None:
+        with BodyWaits() as waits:
+            task = asyncio.create_task(_collect(stream_body(body())))
+            await waits.reached()
+        task.cancel()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # The request ended, and the loop is free, before the close ends.
+        assert closed_by == []
+        release.set()
+
+    asyncio.run(disconnect())
+    assert len(closed_by) == 1
+    assert closed_by != [loop_thread]

@@ -335,6 +335,10 @@ termination grace period is much shorter, so it ends running turns first
    stream.** Tools open short sessions when they need one. Setup closes its
    session before file loading. Cloud infrastructure drops idle connections
    during long runs.
+   The preparation and `tools/tool_constructor.py:construct_tools` hold one
+   session while they open a second. They wait in
+   `db/engine/sql_engine.py:nested_session_slot` first, or a burst of turns
+   takes the whole pool and each turn waits for another until the timeout.
 5. `presentation-does-not-drive-execution` **Rendering never drives execution.**
    Runtime state owns model and tool progress. `ResponsePresenter` and
    `chat/renderer.py:MessageRenderer` only read events and saved steps to make
