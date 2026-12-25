@@ -6,11 +6,17 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.engine import Engine
 
-from onyx.chat import process_message
+from onyx.cache.interface import CacheLockLostError
+from onyx.chat import chat_processing_checker, process_message
+from onyx.chat.chat_processing_checker import (
+    PREPARATION_LEASE_SECONDS,
+    ChatTurnAdmission,
+)
 from onyx.db.engine import session_slots, shard_registry, sql_engine
 from onyx.db.engine.shard_registry import ShardRegistry, ShardSpec
 from onyx.db.engine.sql_engine import SqlEngine, nested_session_slot
@@ -22,6 +28,7 @@ from onyx.llm.cancellation import (
 from onyx.server.query_and_chat.models import SendMessageRequest
 from onyx.tools import tool_constructor
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
+from tests.unit.fakes import FakeCache
 
 _SHARD_B = ShardSpec(
     name="b", host="localhost", port="1", db="b", user="u", password="p"
@@ -87,13 +94,18 @@ def _free_slots(engine: Engine) -> int:
     return session_slots._slots[engine]._value
 
 
-def _prepare(opens: MagicMock) -> None:
+def _prepare(
+    opens: MagicMock, handed_admission: ChatTurnAdmission | None = None
+) -> None:
     with (
         patch.object(process_message, "get_session_with_current_tenant", opens),
         patch.object(process_message, "get_cache_backend"),
     ):
         process_message.prepare_chat_turn(
-            SendMessageRequest(message="hello"), MagicMock(), None
+            SendMessageRequest(message="hello"),
+            MagicMock(),
+            None,
+            handed_admission=handed_admission,
         )
 
 
@@ -221,3 +233,117 @@ def test_a_stop_that_comes_with_the_slot_opens_no_session(
         _build_tools(opens)
     opens.assert_not_called()
     assert _free_slots(engines["a"]) == free
+
+
+class _Clock:
+    """The lease clock. The slots keep the real one."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _ExpiringCache(FakeCache):
+    """Drops the owner of a chat when its lease ends."""
+
+    def __init__(self, clock: _Clock) -> None:
+        super().__init__()
+        self._clock = clock
+        self._ends: dict[str, float] = {}
+        self.renewed = threading.Event()
+
+    def set(
+        self, key: str, value: str | bytes | int | float, ex: int | None = None
+    ) -> None:
+        super().set(key, value, ex)
+        self._ends[key] = self._clock.now + (ex or float("inf"))
+
+    def get(self, key: str) -> bytes | None:
+        if self._clock.now >= self._ends.get(key, 0.0):
+            self.delete(key)
+        return super().get(key)
+
+    def renew_if_value(self, key: str, expected: bytes, seconds: int) -> bool:
+        owned = self.get(key) == expected
+        if owned:
+            self._ends[key] = self._clock.now + seconds
+        self.renewed.set()
+        return owned
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    clock = _Clock()
+    monkeypatch.setattr(chat_processing_checker, "time", clock)
+    return clock
+
+
+def _hand_over(cache: FakeCache, session_id: UUID) -> ChatTurnAdmission:
+    ending = ChatTurnAdmission(cache)
+    ending.claim(session_id)
+    handed = ending.release(hand_off=lambda: True)
+    assert handed is not None
+    return handed
+
+
+def test_a_handed_over_turn_keeps_its_chat_in_a_wait_longer_than_its_lease(
+    engines: dict[str, Engine], clock: _Clock
+) -> None:
+    cache = _ExpiringCache(clock)
+    session_id = uuid4()
+    handed = _hand_over(cache, session_id)
+    owned: list[bool] = []
+
+    def open_session(*_args: object, **_kwargs: object) -> None:
+        try:
+            handed.check_owner(session_id)
+            owned.append(True)
+        except CacheLockLostError:
+            owned.append(False)
+        raise _Opened
+
+    def run() -> None:
+        with _as_tenant("a"), pytest.raises(_Opened):
+            _prepare(MagicMock(side_effect=open_session), handed)
+
+    with _hold_every_slot(engines["a"]) as give_back:
+        turn = threading.Thread(target=run, daemon=True)
+        turn.start()
+        waited = 0.0
+        while waited <= PREPARATION_LEASE_SECONDS:
+            cache.renewed.clear()
+            clock.now += 40
+            waited += 40
+            cache.renewed.wait(2)
+        assert owned == []
+        give_back()
+        turn.join(10)
+    assert owned == [True]
+
+
+def test_a_handed_over_turn_that_lost_its_chat_stops_its_wait(
+    engines: dict[str, Engine], clock: _Clock
+) -> None:
+    cache = _ExpiringCache(clock)
+    handed = _hand_over(cache, uuid4())
+    ended = threading.Event()
+    opens = MagicMock()
+
+    def run() -> None:
+        with (
+            _as_tenant("a"),
+            pytest.raises(CacheLockLostError, match="admission was lost"),
+        ):
+            _prepare(opens, handed)
+        ended.set()
+
+    # Every slot stays taken: only the lost chat can end the wait.
+    with _hold_every_slot(engines["a"]):
+        turn = threading.Thread(target=run, daemon=True)
+        turn.start()
+        cache.delete_all_keys()
+        clock.now += 40
+        assert ended.wait(5)
+    opens.assert_not_called()
